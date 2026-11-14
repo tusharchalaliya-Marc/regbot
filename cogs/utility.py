@@ -78,6 +78,13 @@ class Utility(commands.Cog, name="Utility"):
         self.bot.prefix_cache[ctx.guild.id] = new_prefix
         await ctx.success(f"Command prefix updated to: `{new_prefix}`")
 
+    @commands.hybrid_command(name="shutdown", aliases=["stopbot"])
+    @commands.is_owner()
+    async def shutdown_bot(self, ctx: Context):
+        """Safely shuts down the bot (Owner only)."""
+        await ctx.success("🛑 **Shutting down bot safely...** Goodbye!")
+        await self.bot.close()
+
     @commands.hybrid_command(name="help")
     async def help_command(self, ctx: Context):
         """Complete command menu and documentation."""
