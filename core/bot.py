@@ -75,6 +75,24 @@ class ApexBot(commands.AutoShardedBot):
 
         self.add_view(PersistentSlotManagerView(self))
 
+        # 4. Keep-alive web server for Render / Cloud hosts
+        self.loop.create_task(self._start_keepalive_server())
+
+    async def _start_keepalive_server(self):
+        try:
+            from aiohttp import web
+            port = int(os.environ.get("PORT", 8080))
+            app = web.Application()
+            app.router.add_get("/", lambda r: web.Response(text="ApexReg Bot is Alive & Running 24/7!"))
+            app.router.add_get("/ping", lambda r: web.Response(text="Pong!"))
+            runner = web.AppRunner(app)
+            await runner.setup()
+            site = web.TCPSite(runner, "0.0.0.0", port)
+            await site.start()
+            logger.info(f"Keep-alive web server started on port {port}")
+        except Exception as e:
+            logger.warning(f"Keep-alive server not started: {e}")
+
     async def on_ready(self):
         logger.info(f"Logged in as {self.user} (ID: {self.user.id})")
         logger.info(f"Serving {len(self.guilds)} guilds with {len(self.shards)} shard(s)")
