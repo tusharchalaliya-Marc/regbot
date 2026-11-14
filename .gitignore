@@ -1,0 +1,27 @@
+# Environment & Secrets (NEVER push your bot token!)
+.env
+.env.local
+
+# Database & Logs
+data/*.db
+data/*.db-journal
+data/*.log
+*.db
+*.log
+
+# Python bytecode & cache
+__pycache__/
+*.py[cod]
+*$py.class
+cogs/__pycache__/
+core/__pycache__/
+
+# Virtual Environments
+venv/
+.venv/
+env/
+
+# IDEs
+.vscode/
+.idea/
+
