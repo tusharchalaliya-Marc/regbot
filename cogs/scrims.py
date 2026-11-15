@@ -408,6 +408,7 @@ class Scrims(commands.Cog, name="Scrims"):
         ping_role: Optional[discord.Role] = None,
     ):
         """Set up a new scrim registration."""
+        await ctx.defer()
         existing = await self.bot.db.get_scrim_by_reg_channel(reg_channel.id)
         if existing:
             return await ctx.error(
@@ -454,6 +455,7 @@ class Scrims(commands.Cog, name="Scrims"):
     @app_commands.describe(scrim_id="ID of the scrim to open (optional if in reg channel)")
     async def scrim_open(self, ctx: Context, scrim_id: Optional[int] = None):
         """Open registration and unlock the channel immediately."""
+        await ctx.defer()
         if scrim_id:
             scrim = await self.bot.db.get_scrim_by_id(scrim_id)
         else:
@@ -478,6 +480,7 @@ class Scrims(commands.Cog, name="Scrims"):
     )
     async def scrim_time(self, ctx: Context, scrim_id: int, open_time: str):
         """Set or remove the automatic daily open schedule for a scrim."""
+        await ctx.defer()
         scrim = await self.bot.db.get_scrim_by_id(scrim_id)
         if not scrim:
             return await ctx.error("Scrim not found.")
@@ -502,6 +505,7 @@ class Scrims(commands.Cog, name="Scrims"):
     @app_commands.describe(scrim_id="ID of the scrim to close (optional if in reg channel)")
     async def scrim_close(self, ctx: Context, scrim_id: Optional[int] = None):
         """Close registration and lock the channel."""
+        await ctx.defer()
         if scrim_id:
             scrim = await self.bot.db.get_scrim_by_id(scrim_id)
         else:
@@ -517,6 +521,7 @@ class Scrims(commands.Cog, name="Scrims"):
     @app_commands.describe(scrim_id="ID of the scrim")
     async def scrim_slotlist(self, ctx: Context, scrim_id: Optional[int] = None):
         """View or refresh the slotlist."""
+        await ctx.defer()
         if scrim_id:
             scrim = await self.bot.db.get_scrim_by_id(scrim_id)
         else:
@@ -533,6 +538,7 @@ class Scrims(commands.Cog, name="Scrims"):
     @app_commands.describe(scrim_id="ID of the scrim to clean")
     async def scrim_clean(self, ctx: Context, scrim_id: Optional[int] = None):
         """Reset scrim slots, remove roles, and purge registration channel."""
+        await ctx.defer()
         if scrim_id:
             scrim = await self.bot.db.get_scrim_by_id(scrim_id)
         else:
@@ -584,6 +590,7 @@ class Scrims(commands.Cog, name="Scrims"):
         self, ctx: Context, scrim_id: int, slot_num: int, team_name: str
     ):
         """Reserve a slot for an invited team."""
+        await ctx.defer()
         scrim = await self.bot.db.get_scrim_by_id(scrim_id)
         if not scrim:
             return await ctx.error("Scrim not found.")
@@ -607,6 +614,7 @@ class Scrims(commands.Cog, name="Scrims"):
     @scrim_group.command(name="list")
     async def scrim_list(self, ctx: Context):
         """List all scrims in this server."""
+        await ctx.defer()
         scrims = await self.bot.db.get_guild_scrims(ctx.guild.id)
         if not scrims:
             return await ctx.info(
@@ -633,6 +641,7 @@ class Scrims(commands.Cog, name="Scrims"):
     @app_commands.describe(scrim_id="ID of the scrim to delete")
     async def scrim_delete(self, ctx: Context, scrim_id: int):
         """Delete a scrim setup."""
+        await ctx.defer()
         scrim = await self.bot.db.get_scrim_by_id(scrim_id)
         if not scrim:
             return await ctx.error("Scrim not found.")

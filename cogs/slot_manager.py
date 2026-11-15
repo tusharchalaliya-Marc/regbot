@@ -251,6 +251,7 @@ class SlotManager(commands.Cog, name="SlotManager"):
         channel: Optional[discord.TextChannel] = None,
     ):
         """Post the self-service Claim / Cancel Slot Manager panel."""
+        await ctx.defer()
         target_channel = channel or ctx.channel
         scrim = await self.bot.db.get_scrim_by_id(scrim_id)
         if not scrim:

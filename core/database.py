@@ -259,6 +259,18 @@ class Database:
                 results.append(item)
             return results
 
+    async def get_all_scrims_with_open_time(self) -> List[Dict[str, Any]]:
+        async with self._conn.execute(
+            "SELECT * FROM scrims WHERE open_time IS NOT NULL AND open_time != ''"
+        ) as cur:
+            rows = await cur.fetchall()
+            results = []
+            for row in rows:
+                item = dict(row)
+                item["available_slots"] = json.loads(item["available_slots"])
+                results.append(item)
+            return results
+
     async def update_scrim(self, scrim_id: int, **kwargs):
         if "available_slots" in kwargs and isinstance(kwargs["available_slots"], list):
             kwargs["available_slots"] = json.dumps(kwargs["available_slots"])
