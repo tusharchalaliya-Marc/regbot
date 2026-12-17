@@ -26,6 +26,7 @@ DB_PATH = BASE_DIR / os.getenv("DATABASE_PATH", "data/regbot.db")
 DEFAULT_REQUIRED_MENTIONS = 4
 DEFAULT_TOTAL_SLOTS = 20
 DEFAULT_START_SLOT = 1
+TIMEZONE = os.getenv("TIMEZONE", "Asia/Kolkata")
 
 # Emojis
 CHECK_EMOJI = "✅"

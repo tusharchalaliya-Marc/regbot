@@ -1,9 +1,10 @@
 import asyncio
-from datetime import datetime
+from datetime import datetime, timedelta
 import json
 import logging
 import re
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
+from zoneinfo import ZoneInfo
 import discord
 from discord import app_commands
 from discord.ext import commands, tasks
@@ -11,6 +12,14 @@ import config
 from core.context import Context
 
 logger = logging.getLogger("ApexReg.Scrims")
+
+
+def get_local_now() -> datetime:
+    """Returns current datetime in the configured timezone (default Asia/Kolkata)."""
+    try:
+        return datetime.now(ZoneInfo(config.TIMEZONE))
+    except Exception:
+        return datetime.now()
 
 
 def parse_time_input(time_str: str) -> Optional[str]:
@@ -24,6 +33,21 @@ def parse_time_input(time_str: str) -> Optional[str]:
         except ValueError:
             pass
     return None
+
+
+def calculate_schedule_from_match(
+    match_time_str: str, open_before_minutes: int = 60
+) -> Optional[Tuple[str, str, str]]:
+    """
+    Given a match time (e.g. '3:00 PM' or '15:00'), returns (open_hm, close_hm, match_hm).
+    By default opens 60 minutes (1 hour) before match_time and closes at match_time.
+    """
+    match_hm = parse_time_input(match_time_str)
+    if not match_hm:
+        return None
+    match_dt = datetime.strptime(match_hm, "%H:%M")
+    open_dt = match_dt - timedelta(minutes=open_before_minutes)
+    return open_dt.strftime("%H:%M"), match_hm, match_hm
 
 
 def extract_team_name(message: discord.Message) -> str:
@@ -52,6 +76,8 @@ class Scrims(commands.Cog, name="Scrims"):
         self.bot = bot
         self._reg_lock = asyncio.Lock()
         self._already_opened_today = set()
+        self._already_closed_today = set()
+        self._last_checked_date = None
         self.scrim_timer_task.start()
 
     def cog_unload(self):
@@ -59,25 +85,44 @@ class Scrims(commands.Cog, name="Scrims"):
 
     @tasks.loop(seconds=30)
     async def scrim_timer_task(self):
-        """Checks every 30 seconds if any scrim has reached its scheduled open_time."""
-        now = datetime.now()
+        """Checks every 30 seconds for scheduled auto-open (1 hr before) and auto-close."""
+        now = get_local_now()
         current_hm = now.strftime("%H:%M")
         today_date = now.strftime("%Y-%m-%d")
+
+        if self._last_checked_date != today_date:
+            self._already_opened_today.clear()
+            self._already_closed_today.clear()
+            self._last_checked_date = today_date
 
         try:
             scheduled_scrims = await self.bot.db.get_all_scrims_with_open_time()
             for scrim in scheduled_scrims:
-                if scrim["is_open"]:
-                    continue
-                if scrim["open_time"] == current_hm:
+                # 1. Auto-Open at scheduled open_time (e.g., 1 hr before match)
+                if scrim.get("open_time") == current_hm and not scrim["is_open"]:
                     trigger_key = f"{scrim['id']}:{today_date}:{current_hm}"
-                    if trigger_key in self._already_opened_today:
-                        continue
-                    self._already_opened_today.add(trigger_key)
-                    logger.info(
-                        f"Auto-opening scrim {scrim['name']} (ID: {scrim['id']}) at scheduled time {current_hm}"
-                    )
-                    await self.open_scrim_internal(scrim)
+                    if trigger_key not in self._already_opened_today:
+                        self._already_opened_today.add(trigger_key)
+                        logger.info(
+                            f"Auto-opening scrim {scrim['name']} (ID: {scrim['id']}) at {current_hm}"
+                        )
+                        if scrim.get("auto_clean", 1):
+                            await self.clean_scrim_internal(scrim)
+                            scrim = await self.bot.db.get_scrim_by_id(scrim["id"])
+                        if scrim:
+                            await self.open_scrim_internal(scrim)
+
+                # 2. Auto-Close at scheduled close_time (e.g., match time)
+                if scrim.get("close_time") == current_hm and scrim["is_open"]:
+                    close_key = f"{scrim['id']}:{today_date}:{current_hm}"
+                    if close_key not in self._already_closed_today:
+                        self._already_closed_today.add(close_key)
+                        logger.info(
+                            f"Auto-closing scrim {scrim['name']} (ID: {scrim['id']}) at {current_hm}"
+                        )
+                        await self.close_scrim_internal(
+                            scrim, reason="Scheduled Match Time Reached"
+                        )
         except Exception as e:
             logger.error(f"Error in scrim timer task: {e}")
 
@@ -318,10 +363,11 @@ class Scrims(commands.Cog, name="Scrims"):
             if ping_role:
                 ping_role_text = f"\n{ping_role.mention}"
 
+        match_info = f" | **Match Time:** {scrim['match_time']}" if scrim.get("match_time") else ""
         open_embed = discord.Embed(
             title="🟢 Registration Started!",
             description=(
-                f"**{scrim['name']}** registration is now **OPEN**!\n\n"
+                f"**{scrim['name']}** registration is now **OPEN**!{match_info}\n\n"
                 f"📌 **Format Requirements:**\n"
                 f"• Team Name\n"
                 f"• Minimum {scrim['required_mentions']} player mentions\n"
@@ -332,6 +378,36 @@ class Scrims(commands.Cog, name="Scrims"):
         )
         await reg_channel.send(content=ping_role_text or None, embed=open_embed)
         return True
+
+    async def clean_scrim_internal(self, scrim: Dict):
+        """Internal helper to reset slots, remove roles, and purge registration channel."""
+        guild = self.bot.get_guild(scrim["guild_id"])
+        if guild:
+            role = guild.get_role(scrim["role_id"])
+            if role:
+                assigned = await self.bot.db.get_assigned_slots(scrim["id"])
+                for slot in assigned:
+                    member = guild.get_member(slot["user_id"])
+                    if member and role in member.roles:
+                        try:
+                            await member.remove_roles(role, reason="Scrim auto-clean")
+                        except discord.Forbidden:
+                            pass
+
+        await self.bot.db.clear_scrim_slots(scrim["id"])
+        await self.bot.db.update_scrim(scrim["id"], is_open=0)
+
+        if guild:
+            reg_channel = guild.get_channel(scrim["reg_channel_id"])
+            if reg_channel:
+                try:
+                    await reg_channel.purge(limit=100, check=lambda m: not m.pinned)
+                except Exception as e:
+                    logger.error(f"Failed to purge channel: {e}")
+
+        updated = await self.bot.db.get_scrim_by_id(scrim["id"])
+        if updated:
+            await self.refresh_slotlist(updated)
 
     async def close_scrim_internal(self, scrim: Dict, reason: str = "Closed"):
         """Internal helper to close scrim and lock channel."""
@@ -371,7 +447,9 @@ class Scrims(commands.Cog, name="Scrims"):
         embed = ctx.embed(
             title="🎮 Scrims Management Commands",
             description=(
-                "`/scrim setup` - Setup a new scrim registration channel\n"
+                "`/scrim setup` - Setup a new scrim (with optional daily match_time)\n"
+                "`/scrim time` - Schedule daily auto-open (1 hr before) & auto-close\n"
+                "`/scrim autoclean` - Toggle daily auto-clean before opening\n"
                 "`/scrim open` - Open registration and unlock channel\n"
                 "`/scrim close` - Close registration and lock channel\n"
                 "`/scrim slotlist` - Generate or refresh slotlist\n"
@@ -386,10 +464,11 @@ class Scrims(commands.Cog, name="Scrims"):
     @scrim_group.command(name="setup")
     @commands.has_permissions(manage_guild=True)
     @app_commands.describe(
-        name="Name of the scrim (e.g. Daily Scrims 7PM)",
+        name="Name of the scrim (e.g. 3PM Scrims or 9PM Scrims)",
         reg_channel="Channel where teams will send registration format",
         slotlist_channel="Channel where the slotlist embed will be posted",
         role="Role given to registered teams",
+        match_time="Daily match time (e.g. '3:00 PM' or '9:00 PM') — auto-opens 1 hr before!",
         total_slots="Total number of slots (default 20)",
         start_slot="Starting slot number (default 1)",
         required_mentions="Minimum player mentions required (default 4)",
@@ -402,18 +481,38 @@ class Scrims(commands.Cog, name="Scrims"):
         reg_channel: discord.TextChannel,
         slotlist_channel: discord.TextChannel,
         role: discord.Role,
+        match_time: Optional[str] = None,
         total_slots: int = 20,
         start_slot: int = 1,
         required_mentions: int = 4,
         ping_role: Optional[discord.Role] = None,
     ):
-        """Set up a new scrim registration."""
+        """Set up a new scrim registration (supports daily match_time auto-open 1 hr before)."""
         await ctx.defer()
-        existing = await self.bot.db.get_scrim_by_reg_channel(reg_channel.id)
-        if existing:
-            return await ctx.error(
-                f"{reg_channel.mention} is already being used for **{existing['name']}** (ID: {existing['id']})."
-            )
+
+        open_hm = None
+        close_hm = None
+        match_hm = None
+        if match_time:
+            sched = calculate_schedule_from_match(match_time, open_before_minutes=60)
+            if not sched:
+                return await ctx.error(
+                    "Invalid `match_time` format! Examples: `3:00 PM`, `9:00 PM`, `15:00`, `21:00`."
+                )
+            open_hm, close_hm, match_hm = sched
+
+        # Prevent duplicate scrim with the same open_time on the same channel
+        guild_scrims = await self.bot.db.get_guild_scrims(ctx.guild.id)
+        for existing in guild_scrims:
+            if existing["reg_channel_id"] == reg_channel.id:
+                if not match_time and not existing.get("open_time"):
+                    return await ctx.error(
+                        f"{reg_channel.mention} already has an unscheduled scrim **{existing['name']}** (ID: {existing['id']}). Provide `match_time` (e.g. `3:00 PM`) to schedule multiple daily scrims in one channel!"
+                    )
+                if open_hm and existing.get("open_time") == open_hm:
+                    return await ctx.error(
+                        f"{reg_channel.mention} already has **{existing['name']}** (ID: {existing['id']}) opening at `{open_hm}`."
+                    )
 
         scrim_id = await self.bot.db.create_scrim(
             guild_id=ctx.guild.id,
@@ -425,6 +524,9 @@ class Scrims(commands.Cog, name="Scrims"):
             start_slot=start_slot,
             required_mentions=required_mentions,
             ping_role_id=ping_role.id if ping_role else None,
+            open_time=open_hm,
+            close_time=close_hm,
+            match_time=match_hm,
         )
 
         scrim = await self.bot.db.get_scrim_by_id(scrim_id)
@@ -433,6 +535,16 @@ class Scrims(commands.Cog, name="Scrims"):
         slotlist_embed = await self.build_slotlist_embed(scrim)
         slotlist_msg = await slotlist_channel.send(embed=slotlist_embed)
         await self.bot.db.update_scrim(scrim_id, slotlist_message_id=slotlist_msg.id)
+
+        schedule_line = (
+            f"**Daily Schedule ({config.TIMEZONE}):**\n"
+            f"• Match Time: `{match_hm}`\n"
+            f"• Auto-Opens (1 hr before): `{open_hm}`\n"
+            f"• Auto-Closes: `{close_hm}` (or when slots full)\n"
+            f"• Auto-Clean before open: `ON`\n\n"
+            if match_hm
+            else f"Use `/scrim open {scrim_id}` to start registration, or `/scrim time {scrim_id} 3:00 PM` to schedule daily!\n\n"
+        )
 
         embed = ctx.embed(
             title="✅ Scrim Setup Complete!",
@@ -445,7 +557,7 @@ class Scrims(commands.Cog, name="Scrims"):
                 f"**Slots:** {total_slots} (Slots {start_slot} to {start_slot + total_slots - 1})\n"
                 f"**Required Mentions:** {required_mentions}\n"
                 f"**Ping Role:** {ping_role.mention if ping_role else 'None'}\n\n"
-                f"Use `/scrim open {scrim_id}` to start registration!"
+                + schedule_line
             ),
         )
         await ctx.send(embed=embed)
@@ -476,28 +588,66 @@ class Scrims(commands.Cog, name="Scrims"):
     @commands.has_permissions(manage_guild=True)
     @app_commands.describe(
         scrim_id="ID of the scrim",
-        open_time="Time to open daily (e.g. 19:00 or 7:00 PM, or 'off' to disable)",
+        match_time="Daily match time (e.g. '3:00 PM' or '9:00 PM', or 'off' to disable)",
+        open_before_minutes="Minutes before match time to open registration (default 60 = 1 hour)",
     )
-    async def scrim_time(self, ctx: Context, scrim_id: int, open_time: str):
-        """Set or remove the automatic daily open schedule for a scrim."""
+    async def scrim_time(
+        self,
+        ctx: Context,
+        scrim_id: int,
+        match_time: str,
+        open_before_minutes: int = 60,
+    ):
+        """Schedule daily auto-open (1 hr before match) & auto-close (at match time)."""
         await ctx.defer()
         scrim = await self.bot.db.get_scrim_by_id(scrim_id)
         if not scrim:
             return await ctx.error("Scrim not found.")
 
-        if open_time.lower() in ("off", "none", "remove", "disable"):
-            await self.bot.db.update_scrim(scrim_id, open_time=None)
-            return await ctx.success(f"Disabled automated scheduled opening for **{scrim['name']}**.")
-
-        parsed_time = parse_time_input(open_time)
-        if not parsed_time:
-            return await ctx.error(
-                "Invalid time format! Examples: `19:00`, `7:00 PM`, `18:30`, `8 PM`."
+        if match_time.lower() in ("off", "none", "remove", "disable"):
+            await self.bot.db.update_scrim(
+                scrim_id, open_time=None, close_time=None, match_time=None
+            )
+            return await ctx.success(
+                f"Disabled automated daily schedule for **{scrim['name']}**."
             )
 
-        await self.bot.db.update_scrim(scrim_id, open_time=parsed_time)
+        open_before_minutes = max(5, min(open_before_minutes, 360))
+        sched = calculate_schedule_from_match(match_time, open_before_minutes)
+        if not sched:
+            return await ctx.error(
+                "Invalid time format! Examples: `3:00 PM`, `9:00 PM`, `15:00`, `21:00`."
+            )
+
+        open_hm, close_hm, match_hm = sched
+        await self.bot.db.update_scrim(
+            scrim_id, open_time=open_hm, close_time=close_hm, match_time=match_hm
+        )
         await ctx.success(
-            f"⏰ **Automated Schedule Set!**\n**{scrim['name']}** will automatically unlock and open every day at **{parsed_time}** (24-hour clock)."
+            f"⏰ **Daily Schedule Set for {scrim['name']}!**\n"
+            f"• **Match Time:** `{match_hm}`\n"
+            f"• **Auto-Open ({open_before_minutes} min before):** `{open_hm}`\n"
+            f"• **Auto-Close:** `{close_hm}` (or earlier if slots full)\n"
+            f"• **Timezone:** `{config.TIMEZONE}`"
+        )
+
+    @scrim_group.command(name="autoclean")
+    @commands.has_permissions(manage_guild=True)
+    @app_commands.describe(
+        scrim_id="ID of the scrim",
+        enabled="True to auto-clean yesterday's slots/roles before opening daily, False to disable",
+    )
+    async def scrim_autoclean(self, ctx: Context, scrim_id: int, enabled: bool):
+        """Enable or disable automatic daily cleanup before registration opens."""
+        await ctx.defer()
+        scrim = await self.bot.db.get_scrim_by_id(scrim_id)
+        if not scrim:
+            return await ctx.error("Scrim not found.")
+
+        await self.bot.db.update_scrim(scrim_id, auto_clean=1 if enabled else 0)
+        status = "ON" if enabled else "OFF"
+        await ctx.success(
+            f"Auto-Clean before daily open for **{scrim['name']}** is now **{status}**."
         )
 
     @scrim_group.command(name="close")
@@ -547,33 +697,7 @@ class Scrims(commands.Cog, name="Scrims"):
         if not scrim:
             return await ctx.error("Scrim not found.")
 
-        # 1. Remove roles from registered members
-        role = ctx.guild.get_role(scrim["role_id"])
-        if role:
-            assigned = await self.bot.db.get_assigned_slots(scrim["id"])
-            for slot in assigned:
-                member = ctx.guild.get_member(slot["user_id"])
-                if member and role in member.roles:
-                    try:
-                        await member.remove_roles(role, reason="Scrim clean")
-                    except discord.Forbidden:
-                        pass
-
-        # 2. Reset database slots
-        await self.bot.db.clear_scrim_slots(scrim["id"])
-        await self.bot.db.update_scrim(scrim["id"], is_open=0)
-
-        # 3. Purge registration channel
-        reg_channel = ctx.guild.get_channel(scrim["reg_channel_id"])
-        if reg_channel:
-            try:
-                await reg_channel.purge(limit=100, check=lambda m: not m.pinned)
-            except Exception as e:
-                logger.error(f"Failed to purge channel: {e}")
-
-        # 4. Refresh slotlist
-        scrim = await self.bot.db.get_scrim_by_id(scrim["id"])
-        await self.refresh_slotlist(scrim)
+        await self.clean_scrim_internal(scrim)
 
         await ctx.success(
             f"Successfully cleaned **{scrim['name']}**! Slots reset and registration closed."
@@ -624,10 +748,17 @@ class Scrims(commands.Cog, name="Scrims"):
         embed = ctx.embed(title=f"📋 Scrims in {ctx.guild.name}")
         for s in scrims:
             status = "🟢 Open" if s["is_open"] else "🔴 Closed"
+            sched_str = (
+                f"Match `{s.get('match_time') or '-'}` | Open `{s['open_time']}` | Close `{s.get('close_time') or '-'}`"
+                if s.get("open_time")
+                else "Manual (No schedule)"
+            )
             embed.add_field(
                 name=f"{s['name']} (ID: {s['id']})",
                 value=(
                     f"**Status:** {status}\n"
+                    f"**Schedule:** {sched_str}\n"
+                    f"**Auto-Clean:** {'ON' if s.get('auto_clean', 1) else 'OFF'}\n"
                     f"**Reg Channel:** <#{s['reg_channel_id']}>\n"
                     f"**Slotlist:** <#{s['slotlist_channel_id']}>\n"
                     f"**Slots:** {len(s['available_slots'])}/{s['total_slots']} free"

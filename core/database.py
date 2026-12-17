@@ -48,7 +48,7 @@ class Database:
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     guild_id INTEGER NOT NULL,
                     name TEXT NOT NULL,
-                    reg_channel_id INTEGER UNIQUE NOT NULL,
+                    reg_channel_id INTEGER NOT NULL,
                     slotlist_channel_id INTEGER NOT NULL,
                     slotlist_message_id INTEGER,
                     role_id INTEGER NOT NULL,
@@ -62,6 +62,8 @@ class Database:
                     no_duplicate_name INTEGER DEFAULT 1,
                     ping_role_id INTEGER,
                     open_time TEXT,
+                    close_time TEXT,
+                    match_time TEXT,
                     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
                 );
                 """
@@ -154,6 +156,81 @@ class Database:
             )
 
             await self._conn.commit()
+            await self._migrate_scrims_table()
+
+    async def _migrate_scrims_table(self):
+        """Ensure scrims table has match_time/close_time and allows multiple scrims per channel."""
+        async with self._conn.execute("PRAGMA table_info(scrims)") as cur:
+            cols = {row["name"] for row in await cur.fetchall()}
+
+        if "close_time" not in cols:
+            await self._conn.execute("ALTER TABLE scrims ADD COLUMN close_time TEXT")
+        if "match_time" not in cols:
+            await self._conn.execute("ALTER TABLE scrims ADD COLUMN match_time TEXT")
+
+        async with self._conn.execute("PRAGMA index_list(scrims)") as cur:
+            indexes = await cur.fetchall()
+
+        has_unique_reg = False
+        for idx in indexes:
+            if idx["unique"]:
+                async with self._conn.execute(f"PRAGMA index_info('{idx['name']}')") as icur:
+                    idx_cols = [r["name"] for r in await icur.fetchall()]
+                    if idx_cols == ["reg_channel_id"]:
+                        has_unique_reg = True
+                        break
+
+        if has_unique_reg:
+            await self._conn.execute("PRAGMA foreign_keys=OFF")
+            await self._conn.execute(
+                """
+                CREATE TABLE scrims_new (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    guild_id INTEGER NOT NULL,
+                    name TEXT NOT NULL,
+                    reg_channel_id INTEGER NOT NULL,
+                    slotlist_channel_id INTEGER NOT NULL,
+                    slotlist_message_id INTEGER,
+                    role_id INTEGER NOT NULL,
+                    required_mentions INTEGER DEFAULT 4,
+                    start_slot INTEGER DEFAULT 1,
+                    total_slots INTEGER DEFAULT 20,
+                    available_slots TEXT NOT NULL,
+                    is_open INTEGER DEFAULT 0,
+                    auto_clean INTEGER DEFAULT 1,
+                    teamname_compulsion INTEGER DEFAULT 1,
+                    no_duplicate_name INTEGER DEFAULT 1,
+                    ping_role_id INTEGER,
+                    open_time TEXT,
+                    close_time TEXT,
+                    match_time TEXT,
+                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                );
+                """
+            )
+            await self._conn.execute(
+                """
+                INSERT INTO scrims_new (
+                    id, guild_id, name, reg_channel_id, slotlist_channel_id,
+                    slotlist_message_id, role_id, required_mentions, start_slot,
+                    total_slots, available_slots, is_open, auto_clean,
+                    teamname_compulsion, no_duplicate_name, ping_role_id,
+                    open_time, close_time, match_time, created_at
+                )
+                SELECT
+                    id, guild_id, name, reg_channel_id, slotlist_channel_id,
+                    slotlist_message_id, role_id, required_mentions, start_slot,
+                    total_slots, available_slots, is_open, auto_clean,
+                    teamname_compulsion, no_duplicate_name, ping_role_id,
+                    open_time, close_time, match_time, created_at
+                FROM scrims;
+                """
+            )
+            await self._conn.execute("DROP TABLE scrims")
+            await self._conn.execute("ALTER TABLE scrims_new RENAME TO scrims")
+            await self._conn.execute("PRAGMA foreign_keys=ON")
+
+        await self._conn.commit()
 
     # ==================== Guild Settings ====================
     async def get_guild_settings(self, guild_id: int) -> Dict[str, Any]:
@@ -198,14 +275,18 @@ class Database:
         start_slot: int = 1,
         required_mentions: int = 4,
         ping_role_id: Optional[int] = None,
+        open_time: Optional[str] = None,
+        close_time: Optional[str] = None,
+        match_time: Optional[str] = None,
     ) -> int:
         available_slots = json.dumps(list(range(start_slot, start_slot + total_slots)))
         async with self._conn.execute(
             """
             INSERT INTO scrims (
                 guild_id, name, reg_channel_id, slotlist_channel_id, role_id,
-                total_slots, start_slot, required_mentions, available_slots, ping_role_id
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                total_slots, start_slot, required_mentions, available_slots,
+                ping_role_id, open_time, close_time, match_time
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 guild_id,
@@ -218,6 +299,9 @@ class Database:
                 required_mentions,
                 available_slots,
                 ping_role_id,
+                open_time,
+                close_time,
+                match_time,
             ),
         ) as cur:
             await self._conn.commit()
@@ -238,7 +322,8 @@ class Database:
         self, reg_channel_id: int
     ) -> Optional[Dict[str, Any]]:
         async with self._conn.execute(
-            "SELECT * FROM scrims WHERE reg_channel_id = ?", (reg_channel_id,)
+            "SELECT * FROM scrims WHERE reg_channel_id = ? ORDER BY is_open DESC, id ASC LIMIT 1",
+            (reg_channel_id,),
         ) as cur:
             row = await cur.fetchone()
             if row:
@@ -261,7 +346,11 @@ class Database:
 
     async def get_all_scrims_with_open_time(self) -> List[Dict[str, Any]]:
         async with self._conn.execute(
-            "SELECT * FROM scrims WHERE open_time IS NOT NULL AND open_time != ''"
+            """
+            SELECT * FROM scrims
+            WHERE (open_time IS NOT NULL AND open_time != '')
+               OR (close_time IS NOT NULL AND close_time != '')
+            """
         ) as cur:
             rows = await cur.fetchall()
             results = []
@@ -351,9 +440,13 @@ class Database:
         await self._conn.execute(
             "DELETE FROM assigned_slots WHERE scrim_id = ?", (scrim_id,)
         )
-        full_slots = list(
-            range(scrim["start_slot"], scrim["start_slot"] + scrim["total_slots"])
-        )
+        reserved = await self.get_reserved_slots(scrim_id)
+        reserved_nums = {r["slot_num"] for r in reserved}
+        full_slots = [
+            s
+            for s in range(scrim["start_slot"], scrim["start_slot"] + scrim["total_slots"])
+            if s not in reserved_nums
+        ]
         await self.update_scrim(scrim_id, available_slots=full_slots)
 
     # ==================== Reserved Slots ====================
