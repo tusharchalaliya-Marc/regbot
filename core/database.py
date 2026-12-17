@@ -138,6 +138,21 @@ class Database:
                 """
             )
 
+            # Secret IDP Messages (only visible to registered players)
+            await cur.execute(
+                """
+                CREATE TABLE IF NOT EXISTS secret_idps (
+                    message_id INTEGER PRIMARY KEY,
+                    guild_id INTEGER NOT NULL,
+                    scrim_id INTEGER NOT NULL,
+                    room_id TEXT NOT NULL,
+                    password TEXT NOT NULL,
+                    map_name TEXT DEFAULT 'Classic',
+                    match_time TEXT DEFAULT 'TBD'
+                );
+                """
+            )
+
             # Tournaments
             await cur.execute(
                 """
@@ -559,4 +574,41 @@ class Database:
         async with self._conn.execute("SELECT * FROM slot_managers") as cur:
             rows = await cur.fetchall()
             return [dict(r) for r in rows]
+
+    # ==================== Secret IDPs ====================
+    async def save_secret_idp(
+        self,
+        message_id: int,
+        guild_id: int,
+        scrim_id: int,
+        room_id: str,
+        password: str,
+        map_name: str = "Classic",
+        match_time: str = "TBD",
+    ):
+        await self._conn.execute(
+            """
+            INSERT OR REPLACE INTO secret_idps (message_id, guild_id, scrim_id, room_id, password, map_name, match_time)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (message_id, guild_id, scrim_id, room_id, password, map_name, match_time),
+        )
+        await self._conn.commit()
+
+    async def get_secret_idp(self, message_id: int) -> Optional[Dict[str, Any]]:
+        async with self._conn.execute(
+            "SELECT * FROM secret_idps WHERE message_id = ?", (message_id,)
+        ) as cur:
+            row = await cur.fetchone()
+            return dict(row) if row else None
+
+    async def get_registered_slot_for_member(
+        self, scrim_id: int, user_id: int
+    ) -> Optional[Dict[str, Any]]:
+        """Returns the slot if user_id is the team leader OR one of the mentioned teammates."""
+        slots = await self.get_assigned_slots(scrim_id)
+        for slot in slots:
+            if slot["user_id"] == user_id or user_id in slot.get("members", []):
+                return slot
+        return None
 

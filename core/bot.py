@@ -70,10 +70,12 @@ class ApexBot(commands.AutoShardedBot):
                         f"Failed to load extension {cog_name}: {e}", exc_info=True
                     )
 
-        # 3. Add persistent views (Slot Manager button views)
+        # 3. Add persistent views (Slot Manager & Secret IDP button views)
         from cogs.slot_manager import PersistentSlotManagerView
+        from cogs.idp import PersistentSecretIDPView
 
         self.add_view(PersistentSlotManagerView(self))
+        self.add_view(PersistentSecretIDPView(self))
 
         # 4. Keep-alive web server for Render / Cloud hosts
         self.loop.create_task(self._start_keepalive_server())

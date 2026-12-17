@@ -42,6 +42,73 @@ class IDPQuickCopyView(discord.ui.View):
         )
 
 
+class PersistentSecretIDPView(discord.ui.View):
+    def __init__(self, bot):
+        super().__init__(timeout=None)
+        self.bot = bot
+
+    @discord.ui.button(
+        label="View Room ID & Password",
+        style=discord.ButtonStyle.green,
+        emoji="🔑",
+        custom_id="apex:secret_idp",
+    )
+    async def view_secret_idp_btn(
+        self, interaction: discord.Interaction, button: discord.ui.Button
+    ):
+        await interaction.response.defer(ephemeral=True)
+        idp_data = await self.bot.db.get_secret_idp(interaction.message.id)
+        if not idp_data:
+            return await interaction.followup.send(
+                "❌ This Room ID & Password has expired or was not found.",
+                ephemeral=True,
+            )
+
+        scrim = await self.bot.db.get_scrim_by_id(idp_data["scrim_id"])
+        if not scrim:
+            return await interaction.followup.send(
+                "❌ Scrim not found.", ephemeral=True
+            )
+
+        slot = await self.bot.db.get_registered_slot_for_member(
+            scrim["id"], interaction.user.id
+        )
+        has_role = any(r.id == scrim["role_id"] for r in getattr(interaction.user, "roles", []))
+
+        if not slot and not has_role:
+            return await interaction.followup.send(
+                f"❌ **Access Denied!** Only teams registered in **{scrim['name']}** can view this Room ID & Password.",
+                ephemeral=True,
+            )
+
+        slot_info = (
+            f"**Slot #{slot['slot_num']}** — {slot['team_name']}"
+            if slot
+            else "Verified Scrim Role"
+        )
+
+        embed = discord.Embed(
+            title=f"🎮 {scrim['name']} — Room Credentials",
+            description=f"✅ Verified: {slot_info}\n*Do not share outside your team!*",
+            color=discord.Color.green(),
+        )
+        embed.add_field(
+            name="🆔 Room ID", value=f"```\n{idp_data['room_id']}\n```", inline=True
+        )
+        embed.add_field(
+            name="🔑 Password", value=f"```\n{idp_data['password']}\n```", inline=True
+        )
+        embed.add_field(
+            name="🗺️ Map", value=f"**{idp_data['map_name']}**", inline=True
+        )
+        embed.add_field(
+            name="⏰ Match Time", value=f"**{idp_data['match_time']}**", inline=True
+        )
+
+        view = IDPQuickCopyView(idp_data["room_id"], idp_data["password"], timeout=300)
+        await interaction.followup.send(embed=embed, view=view, ephemeral=True)
+
+
 class IDPBroadcastModal(discord.ui.Modal, title="🎮 Distribute Room ID & Password"):
     room_id_input = discord.ui.TextInput(
         label="Room ID",
@@ -215,6 +282,95 @@ class IDP(commands.Cog, name="IDP"):
         await interaction.followup.send(
             f"✅ **ID/Password DMed to {success_count} team leaders!**"
             + (f" ({fail_count} failed because their DMs are closed)" if fail_count > 0 else ""),
+            ephemeral=True,
+        )
+
+    @app_commands.command(
+        name="idp_secret",
+        description="Post a protected IDP button — ONLY registered players for that scrim can see the ID/Pass!",
+    )
+    @commands.has_permissions(manage_messages=True)
+    @app_commands.describe(
+        scrim_id="ID of the scrim (e.g. 1 for 3PM, 2 for 9PM)",
+        room_id="Custom Room ID",
+        password="Room Password",
+        map_name="Map name (e.g. Erangel, Miramar, Sanhok)",
+        match_time="Match time (e.g. 3:00 PM or 9:00 PM)",
+        channel="Channel to post the IDP panel in (defaults to current channel)",
+        auto_delete="Minutes until message auto-deletes (default 30, 0 to disable)",
+    )
+    async def idp_secret(
+        self,
+        interaction: discord.Interaction,
+        scrim_id: int,
+        room_id: str,
+        password: str,
+        map_name: str = "Erangel",
+        match_time: Optional[str] = None,
+        channel: Optional[discord.TextChannel] = None,
+        auto_delete: int = 30,
+    ):
+        """Posts a protected IDP panel where only registered teams can reveal the Room ID & Password."""
+        await interaction.response.defer(ephemeral=True)
+
+        scrim = await self.bot.db.get_scrim_by_id(scrim_id)
+        if not scrim:
+            return await interaction.followup.send("❌ Scrim not found.", ephemeral=True)
+
+        target_channel = channel or interaction.channel
+        display_time = match_time or scrim.get("match_time") or "TBD"
+
+        embed = discord.Embed(
+            title=f"🔒 {scrim['name']} — Room ID & Password Ready!",
+            description=(
+                "Room credentials are **protected**.\n"
+                "Click the **`🔑 View Room ID & Password`** button below to reveal them privately.\n\n"
+                f"• **Map:** {map_name.title()}\n"
+                f"• **Match Time:** {display_time}\n"
+                "• **Access:** Registered teams only (unregistered users cannot view)"
+            ),
+            color=self.bot.color,
+            timestamp=datetime.utcnow(),
+        )
+        if auto_delete > 0:
+            expiry_timestamp = int(
+                (datetime.utcnow() + timedelta(minutes=auto_delete)).timestamp()
+            )
+            embed.add_field(
+                name="⏳ Auto-Deletes In",
+                value=f"<t:{expiry_timestamp}:R>",
+                inline=True,
+            )
+        embed.set_footer(text=f"ApexReg Protected IDP • Scrim ID: {scrim_id}")
+
+        role = interaction.guild.get_role(scrim["role_id"])
+        ping_text = role.mention if role else None
+
+        view = PersistentSecretIDPView(self.bot)
+        sent_msg = await target_channel.send(
+            content=ping_text,
+            embed=embed,
+            view=view,
+            allowed_mentions=discord.AllowedMentions(roles=True),
+        )
+
+        await self.bot.db.save_secret_idp(
+            message_id=sent_msg.id,
+            guild_id=interaction.guild.id,
+            scrim_id=scrim_id,
+            room_id=room_id,
+            password=password,
+            map_name=map_name.title(),
+            match_time=display_time,
+        )
+
+        if auto_delete > 0:
+            self.bot.loop.create_task(
+                self._schedule_delete(sent_msg, auto_delete * 60)
+            )
+
+        await interaction.followup.send(
+            f"✅ **Protected IDP posted in {target_channel.mention}!**\nOnly players registered in **{scrim['name']}** can reveal the Room ID & Password.",
             ephemeral=True,
         )
 
